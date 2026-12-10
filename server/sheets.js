@@ -1,0 +1,651 @@
+/**
+ * Proxy Google Sheets : toutes les écritures sont faites côté serveur avec un
+ * compte de service. La clé JSON n'est jamais envoyée au navigateur.
+ *
+ * Deux onglets sont alimentés :
+ *   - l'onglet configuré : journal A:H, une ligne par pointage (poste inclus) ;
+ *   - l'onglet « Synthèse » : une ligne par employé et par jour, avec les heures,
+ *     les différents retards, le total et les heures travaillées. Les colonnes
+ *     en retard reçoivent un fond rouge.
+ *
+ * Mode de test local : RHCL_SHEETS_TEST=1 (jamais en production) n'écrit rien dans
+ * Google. Il ne doit jamais être signalé comme « synchronisé » au navigateur.
+ */
+
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { dirname } from "node:path";
+import { GoogleAuth } from "google-auth-library";
+import { attribuerCompte, journaliser, lireAffectationCompte } from "./store.js";
+import {
+  COLONNES,
+  COLONNES_SYNTHESE,
+  NOM_SYNTHESE,
+  cleSynthese,
+  construireLigneSynthese,
+  migrerLigneSynthese,
+  sansFormule,
+} from "./sheets-core.js";
+
+/* Les règles pures sont partagées avec le Worker Cloudflare : une seule
+   définition des colonnes et des calculs de synthèse. */
+export {
+  COLONNES,
+  COLONNES_SYNTHESE,
+  NOM_SYNTHESE,
+  cleSynthese,
+  construireLigneSynthese,
+  migrerLigneSynthese,
+  sansFormule,
+};
+
+const DOSSIER_DONNEES = join(dirname(fileURLToPath(import.meta.url)), "data");
+const DOSSIER_COMPTES = join(DOSSIER_DONNEES, "comptes-service");
+const CLE_LEGACY = process.env.GOOGLE_SERVICE_ACCOUNT_KEY || join(DOSSIER_DONNEES, "google-service-account.json");
+const PORTEE = "https://www.googleapis.com/auth/spreadsheets";
+const API_SHEETS = "https://sheets.googleapis.com/v4/spreadsheets";
+
+/** Fond orange des pointages badge en attente de validation Admin. */
+const COULEUR_A_VALIDER = { red: 1, green: 0.753, blue: 0 };
+/** Fond initial : blanc, appliqué après validation d'un pointage. */
+const COULEUR_NORMALE = { red: 1, green: 1, blue: 1 };
+
+export function modeTestLocal() {
+  return process.env.RHCL_SHEETS_TEST === "1";
+}
+
+function emailDeLaCle(chemin) {
+  try {
+    const email = JSON.parse(readFileSync(chemin, "utf8").replace(/^\uFEFF/, "")).client_email;
+    return typeof email === "string" && email.includes("@") ? email : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Toutes les clés de comptes de service présentes sur le serveur. La clé
+ * historique `google-service-account.json` reste acceptée, sans doublon.
+ */
+export function listerComptesService() {
+  const comptes = [];
+  if (existsSync(DOSSIER_COMPTES)) {
+    for (const nom of readdirSync(DOSSIER_COMPTES).sort()) {
+      if (!nom.endsWith(".json")) continue;
+      const chemin = join(DOSSIER_COMPTES, nom);
+      const email = emailDeLaCle(chemin);
+      if (email) comptes.push({ fichier: chemin, nom, email });
+    }
+  }
+  if (existsSync(CLE_LEGACY)) {
+    const email = emailDeLaCle(CLE_LEGACY);
+    if (email && !comptes.some(compte => compte.email === email)) {
+      comptes.push({ fichier: CLE_LEGACY, nom: "google-service-account.json", email });
+    }
+  }
+  return comptes;
+}
+
+/** Identifiant Google Sheet valide : évite de créer des affectations parasites. */
+function identifiantValide(spreadsheetId) {
+  return typeof spreadsheetId === "string" && /^[A-Za-z0-9_-]{10,150}$/.test(spreadsheetId);
+}
+
+/** Adresse affichée avant qu'un classeur soit connu (information non secrète). */
+export function compteServiceParDefaut() {
+  if (modeTestLocal()) return "test-local";
+  return listerComptesService()[0]?.email || "non_configure";
+}
+
+/** Adresse à partager en Éditeur pour CE classeur (information non secrète). */
+export function compteServicePour(spreadsheetId) {
+  if (modeTestLocal()) return "test-local";
+  if (!identifiantValide(spreadsheetId)) return "non_configure";
+  return attribuerCompte(spreadsheetId, listerComptesService())?.email || "non_configure";
+}
+
+const authentifications = new Map();
+
+/** Client Google correspondant au compte de service attribué à ce classeur. */
+async function obtenirClient(spreadsheetId) {
+  const comptes = listerComptesService();
+  let affectation = identifiantValide(spreadsheetId) ? lireAffectationCompte(spreadsheetId) : null;
+  if (!affectation && identifiantValide(spreadsheetId)) {
+    attribuerCompte(spreadsheetId, comptes);
+    affectation = lireAffectationCompte(spreadsheetId);
+  }
+  if (!affectation) {
+    throw new Error(
+      "Aucun compte de service disponible : déposer les clés JSON dans server/data/comptes-service/ " +
+        "(ou server/data/google-service-account.json).",
+    );
+  }
+  const compte = comptes.find(element => element.fichier === affectation.fichier);
+  if (!compte) {
+    throw new Error(`La clé du compte de service ${affectation.email} est introuvable sur le serveur.`);
+  }
+  if (!authentifications.has(affectation.fichier)) {
+    authentifications.set(
+      affectation.fichier,
+      new GoogleAuth({ keyFile: affectation.fichier, scopes: [PORTEE] }),
+    );
+  }
+  return { client: await authentifications.get(affectation.fichier).getClient(), email: affectation.email };
+}
+
+function urlClasseur(id) {
+  return `${API_SHEETS}/${encodeURIComponent(id)}`;
+}
+
+function urlOnglet(id, titre) {
+  return `${urlClasseur(id)}/values/${encodeURIComponent(titre)}`;
+}
+
+async function obtenirOnglet(client, spreadsheetId, sheetName) {
+  const reponse = await client.request({
+    url: `${urlClasseur(spreadsheetId)}?fields=sheets.properties.sheetId,sheets.properties.title`,
+    method: "GET",
+  });
+  const onglets = reponse.data?.sheets || [];
+  const onglet = onglets.find(item => item.properties?.title === sheetName);
+  if (!onglet) {
+    throw new Error(`Onglet « ${sheetName} » introuvable dans le classeur.`);
+  }
+  return Number(onglet.properties.sheetId);
+}
+
+/**
+ * Garantit la présence de la ligne d'en-tête A:H. Si l'onglet contient déjà
+ * des pointages sans en-tête, une ligne est insérée en haut pour ne rien
+ * écraser ; les données existantes sont conservées et décalées d'une ligne.
+ */
+async function assurerEntetes(client, spreadsheetId, sheetName, sheetId) {
+  const lecture = await client.request({
+    url: `${urlOnglet(spreadsheetId, sheetName)}!A1:H1`,
+    method: "GET",
+  });
+  const premiere = lecture.data?.values?.[0] || [];
+  const enteteComplet = COLONNES.every(
+    (colonne, index) => String(premiere[index] ?? "").trim() === colonne,
+  );
+
+  if (!enteteComplet) {
+    const enteteConnu = String(premiere[0] ?? "").trim() === COLONNES[0];
+    const contientDonnees = premiere.some(valeur => String(valeur ?? "").trim() !== "");
+    if (!enteteConnu && contientDonnees) {
+      await client.request({
+        url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
+        method: "POST",
+        data: {
+          requests: [
+            {
+              insertDimension: {
+                range: { sheetId, dimension: "ROWS", startIndex: 0, endIndex: 1 },
+                inheritFromBefore: false,
+              },
+            },
+          ],
+        },
+      });
+    }
+
+    await client.request({
+      url: `${urlOnglet(spreadsheetId, sheetName)}!A1:H1`,
+      method: "PUT",
+      params: { valueInputOption: "RAW" },
+      data: { values: [COLONNES] },
+    });
+  }
+
+  /* Couleur verte lisible sur la ligne d'en-tête Sheet1 (appliquée à chaque passage). */
+  await client.request({
+    url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
+    method: "POST",
+    data: {
+      requests: [
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: COLONNES.length },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 0.773, green: 0.878, blue: 0.706 },
+                textFormat: { bold: true, foregroundColor: { red: 0.11, green: 0.31, blue: 0.11 } },
+              },
+            },
+            fields: "userEnteredFormat(backgroundColor,textFormat)",
+          },
+        },
+      ],
+    },
+  });
+}
+
+/**
+ * Écrit puis supprime une ligne d'essai pour prouver que le classeur est
+ * accessible en écriture avec le compte de service.
+ */
+export async function testerClasseur({ spreadsheetId, sheetName }) {
+  if (!spreadsheetId || !sheetName) throw new Error("Identifiant du classeur et nom d'onglet requis.");
+
+  if (modeTestLocal()) {
+    journaliser("sheets_test_local", spreadsheetId, sheetName);
+    return { ok: true, mode: "test-local", ligne_test: 1, compte_service: "test-local" };
+  }
+
+  const { client, email } = await obtenirClient(spreadsheetId);
+  const sheetId = await obtenirOnglet(client, spreadsheetId, sheetName);
+  await assurerEntetes(client, spreadsheetId, sheetName, sheetId);
+
+  const maintenant = new Date().toISOString();
+  const ajout = await client.request({
+    url: `${urlOnglet(spreadsheetId, sheetName)}!A:H:append`,
+    method: "POST",
+    params: { valueInputOption: "USER_ENTERED", insertDataOption: "INSERT_ROWS" },
+    data: {
+      values: [
+        [
+          sansFormule(maintenant),
+          "INSTALLATION",
+          "TEST",
+          "installation",
+          "Ligne d'essai RHConnect Lite",
+          "a_supprimer",
+          "TEST-INSTALLATION",
+          sansFormule(maintenant),
+        ],
+      ],
+    },
+  });
+
+  const range = ajout.data?.updates?.updatedRange || "";
+  const correspondance = range.match(/!A(\d+)/);
+  if (!correspondance) throw new Error("Impossible de localiser la ligne d'essai écrite.");
+  const ligne = Number(correspondance[1]);
+
+  await client.request({
+    url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
+    method: "POST",
+    data: {
+      requests: [
+        {
+          deleteDimension: {
+            range: { sheetId, dimension: "ROWS", startIndex: ligne - 1, endIndex: ligne },
+          },
+        },
+      ],
+    },
+  });
+
+  journaliser("sheets_test_ok", spreadsheetId, `${sheetName} · ligne ${ligne} supprimée · ${email}`);
+  return { ok: true, mode: "google", ligne_test: ligne, compte_service: email };
+}
+
+/**
+ * Alimente l'onglet « Synthèse » : une ligne par employé et par jour. Les
+ * colonnes de retard reçoivent un fond rouge.
+ */
+async function ecrireSynthese(client, spreadsheetId, pointages) {
+  if (!pointages.length) return { ok: true, lignes: 0, en_retard: 0 };
+
+  const metadonnees = await client.request({
+    url: `${urlClasseur(spreadsheetId)}?fields=sheets.properties.sheetId,sheets.properties.title,sheets.basicFilter`,
+    method: "GET",
+  });
+  let onglet = (metadonnees.data?.sheets || []).find(item => item.properties?.title === NOM_SYNTHESE);
+  const misesEnPage = [];
+
+  if (!onglet) {
+    const creation = await client.request({
+      url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
+      method: "POST",
+      data: { requests: [{ addSheet: { properties: { title: NOM_SYNTHESE } } }] },
+    });
+    onglet = creation.data?.replies?.[0]?.addSheet?.properties;
+    if (!onglet) throw new Error("Impossible de créer l'onglet « Synthèse ».");
+  }
+  const sheetId = Number(onglet.properties?.sheetId ?? onglet.sheetId);
+  if (!Number.isFinite(sheetId)) throw new Error("Identifiant de l'onglet « Synthèse » introuvable.");
+  misesEnPage.push({
+    updateSheetProperties: {
+      properties: { sheetId, gridProperties: { frozenRowCount: 1 } },
+      fields: "gridProperties.frozenRowCount",
+    },
+  });
+
+  /* Les en-têtes sont réécrits à chaque lot : migre un ancien onglet 11 colonnes. */
+  await client.request({
+    url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE)}!A1:P1`,
+    method: "PUT",
+    params: { valueInputOption: "RAW" },
+    data: { values: [COLONNES_SYNTHESE] },
+  });
+  misesEnPage.push({
+    repeatCell: {
+      range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 16 },
+      cell: {
+        userEnteredFormat: {
+          backgroundColor: { red: 0.12, green: 0.24, blue: 0.45 },
+          textFormat: { bold: true, foregroundColor: { red: 1, green: 1, blue: 1 } },
+        },
+      },
+      fields: "userEnteredFormat(backgroundColor,textFormat)",
+    },
+  });
+
+  /* Filtres par colonne sur la ligne d'en-tête (nom, heures, statut, retards…). */
+  if (!onglet.basicFilter) {
+    misesEnPage.push({
+      setBasicFilter: {
+        filter: {
+          range: {
+            sheetId,
+            startRowIndex: 0,
+            startColumnIndex: 0,
+            endColumnIndex: COLONNES_SYNTHESE.length,
+          },
+        },
+      },
+    });
+  }
+
+  const lecture = await client.request({
+    url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE)}!A2:P5000`,
+    method: "GET",
+  });
+  const parCle = new Map();
+  (lecture.data?.values || []).forEach((valeurs, index) => {
+    const ligne = migrerLigneSynthese(valeurs);
+    const cle = `${ligne[0] || ""}|${ligne[14] || ""}`;
+    if (cle !== "|") parCle.set(cle, { numero: index + 2, valeurs: ligne });
+  });
+
+  const modifiees = new Map();
+  for (const pointage of pointages) {
+    const cle = cleSynthese(pointage);
+    const precedente = modifiees.get(cle) || parCle.get(cle);
+    modifiees.set(cle, {
+      numero: precedente?.numero ?? null,
+      valeurs: construireLigneSynthese(pointage, precedente?.valeurs || []),
+    });
+  }
+
+  const aAjouter = [];
+  const aModifier = [];
+  const cellulesRouge = [];
+  let prochaineLigne = (lecture.data?.values || []).length + 2;
+  let enRetard = 0;
+
+  for (const { numero, valeurs } of modifiees.values()) {
+    const ligne = numero ?? prochaineLigne++;
+    if (numero) aModifier.push({ range: `${NOM_SYNTHESE}!A${ligne}:P${ligne}`, values: [valeurs] });
+    else aAjouter.push(valeurs);
+
+    /* On efface d'abord l'ancien fond des colonnes de retard : une mise à jour
+       ne doit pas conserver le rouge d'un pointage précédent devenu sans retard. */
+    misesEnPage.push({
+      repeatCell: {
+        range: {
+          sheetId,
+          startRowIndex: ligne - 1,
+          endRowIndex: ligne,
+          startColumnIndex: 7,
+          endColumnIndex: 13,
+        },
+        cell: { userEnteredFormat: { backgroundColor: { red: 1, green: 1, blue: 1 } } },
+        fields: "userEnteredFormat.backgroundColor",
+      },
+    });
+
+    const total = Number(valeurs[12]) || 0;
+    if (total > 0) {
+      enRetard += 1;
+      const colonnes = [7, 12, ...[8, 9, 10, 11].filter(index => (Number(valeurs[index]) || 0) > 0)]
+        .filter((index, position, liste) => liste.indexOf(index) === position);
+      for (const index of colonnes) {
+        cellulesRouge.push({
+          repeatCell: {
+            range: {
+              sheetId,
+              startRowIndex: ligne - 1,
+              endRowIndex: ligne,
+              startColumnIndex: index,
+              endColumnIndex: index + 1,
+            },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 1, green: 0.82, blue: 0.82 },
+                textFormat: { bold: true, foregroundColor: { red: 0.6, green: 0, blue: 0 } },
+              },
+            },
+            fields: "userEnteredFormat(backgroundColor,textFormat)",
+          },
+        });
+      }
+    }
+  }
+
+  if (aAjouter.length) {
+    await client.request({
+      url: `${urlOnglet(spreadsheetId, NOM_SYNTHESE)}!A:P:append`,
+      method: "POST",
+      params: { valueInputOption: "USER_ENTERED", insertDataOption: "INSERT_ROWS" },
+      data: { values: aAjouter },
+    });
+  }
+  if (aModifier.length) {
+    await client.request({
+      url: `${urlClasseur(spreadsheetId)}/values:batchUpdate`,
+      method: "POST",
+      params: { valueInputOption: "USER_ENTERED" },
+      data: { valueInputOption: "USER_ENTERED", data: aModifier },
+    });
+  }
+  const requetes = [...misesEnPage, ...cellulesRouge];
+  if (requetes.length) {
+    await client.request({
+      url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
+      method: "POST",
+      data: { requests: requetes },
+    });
+  }
+
+  return { ok: true, lignes: modifiees.size, en_retard: enRetard };
+}
+
+/** Retrouve la ligne d'un pointage par son ID (colonne G), même si elle a bougé. */
+async function trouverLigneParId(client, spreadsheetId, sheetName, id) {
+  const reponse = await client.request({
+    url: `${urlOnglet(spreadsheetId, sheetName)}!G:G`,
+    method: "GET",
+  });
+  const valeurs = reponse.data?.values || [];
+  for (let index = 0; index < valeurs.length; index += 1) {
+    if (String(valeurs[index]?.[0] || "").trim() === id) return index + 1;
+  }
+  return null;
+}
+
+/** Applique une couleur de fond à une ligne complète A:H. */
+async function colorerLigne(client, spreadsheetId, sheetId, numero, couleur) {
+  await client.request({
+    url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
+    method: "POST",
+    data: {
+      requests: [
+        {
+          repeatCell: {
+            range: {
+              sheetId,
+              startRowIndex: numero - 1,
+              endRowIndex: numero,
+              startColumnIndex: 0,
+              endColumnIndex: COLONNES.length,
+            },
+            cell: { userEnteredFormat: { backgroundColor: couleur } },
+            fields: "userEnteredFormat.backgroundColor",
+          },
+        },
+      ],
+    },
+  });
+}
+
+/** Supprime une ligne ; les lignes suivantes remontent automatiquement. */
+async function supprimerLigne(client, spreadsheetId, sheetId, numero) {
+  await client.request({
+    url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
+    method: "POST",
+    data: {
+      requests: [
+        {
+          deleteDimension: {
+            range: { sheetId, dimension: "ROWS", startIndex: numero - 1, endIndex: numero },
+          },
+        },
+      ],
+    },
+  });
+}
+
+/**
+ * Décision Admin sur un pointage « à valider » déjà écrit dans le classeur.
+ * La ligne est retrouvée par son ID : un décalage de lignes ne peut pas
+ * toucher le pointage d'un autre employé.
+ */
+export async function traiterValidation({ spreadsheetId, sheetName, id, action, pointage }) {
+  if (modeTestLocal()) {
+    journaliser("validation_refusee_test_local", id, action);
+    throw new Error(
+      "Mode test local actif : aucune ligne n'est écrite dans Google Sheets, la validation est impossible.",
+    );
+  }
+
+  const { client } = await obtenirClient(spreadsheetId);
+  const sheetId = await obtenirOnglet(client, spreadsheetId, sheetName);
+  const numero = await trouverLigneParId(client, spreadsheetId, sheetName, id);
+
+  if (action === "rejeter") {
+    if (numero) await supprimerLigne(client, spreadsheetId, sheetId, numero);
+    journaliser(
+      "pointage_rejete_sheet",
+      id,
+      `${sheetName} · ligne=${numero || "introuvable"} · capture supprimée`,
+    );
+    return { ok: true, mode: "google", ligne: numero };
+  }
+
+  let synthese;
+  if (numero) await colorerLigne(client, spreadsheetId, sheetId, numero, COULEUR_NORMALE);
+  try {
+    synthese = await ecrireSynthese(client, spreadsheetId, pointage ? [pointage] : []);
+  } catch (erreur) {
+    synthese = { ok: false, message: String(erreur.message || erreur) };
+    journaliser("synthese_echec", spreadsheetId, `${NOM_SYNTHESE} · ${synthese.message}`);
+  }
+  journaliser(
+    "pointage_valide_sheet",
+    id,
+    `${sheetName} · ligne=${numero || "introuvable"} · synthese=${synthese.ok ? "ok" : "échec"}`,
+  );
+  return { ok: true, mode: "google", ligne: numero, synthese };
+}
+
+/**
+ * Écriture réelle des pointages. `ids` permet de renvoyer la ligne Sheets
+ * attribuée à chaque pointage (colonne ID de la ligne A:H). `pointages`
+ * contient les données structurées nécessaires à l'onglet Synthèse.
+ * `idsAValider` : lignes badge colorées en orange et exclues de la Synthèse
+ * jusqu'à la décision de l'Administrateur.
+ */
+export async function ecrireLignes({
+  spreadsheetId,
+  sheetName,
+  lignes,
+  ids = [],
+  pointages = [],
+  idsAValider = [],
+}) {
+  if (!lignes.length) {
+    return {
+      ecrit: 0,
+      lignes: [],
+      mode: modeTestLocal() ? "test-local" : "google",
+      synthese: { ok: true, lignes: 0, en_retard: 0 },
+    };
+  }
+  if (modeTestLocal()) {
+    journaliser("sheets_ecriture_test", spreadsheetId, `${sheetName} · ${lignes.length} ligne(s) non écrite(s)`);
+    return {
+      ecrit: lignes.length,
+      mode: "test-local",
+      lignes: ids.map((id, index) => ({ id, ligne: index + 1 })),
+      synthese: { ok: true, lignes: 0, en_retard: 0 },
+    };
+  }
+
+  const { client } = await obtenirClient(spreadsheetId);
+  const sheetId = await obtenirOnglet(client, spreadsheetId, sheetName);
+  await assurerEntetes(client, spreadsheetId, sheetName, sheetId);
+  const valeurs = lignes.map(ligne => ligne.map(sansFormule));
+
+  const reponse = await client.request({
+    url: `${urlOnglet(spreadsheetId, sheetName)}!A:H:append`,
+    method: "POST",
+    params: { valueInputOption: "USER_ENTERED", insertDataOption: "INSERT_ROWS" },
+    data: { values: valeurs },
+  });
+
+  const range = reponse.data?.updates?.updatedRange || "";
+  const correspondance = range.match(/!A(\d+)/);
+  if (!correspondance) throw new Error("Impossible de localiser les lignes écrites dans le classeur.");
+  const premiere = Number(correspondance[1]);
+
+  const numeros = new Map(ids.map((id, index) => [id, premiere + index]));
+  const aValider = new Set(idsAValider);
+  const colorations = [];
+  for (const id of aValider) {
+    const numero = numeros.get(id);
+    if (!numero) continue;
+    colorations.push({
+      repeatCell: {
+        range: {
+          sheetId,
+          startRowIndex: numero - 1,
+          endRowIndex: numero,
+          startColumnIndex: 0,
+          endColumnIndex: COLONNES.length,
+        },
+        cell: { userEnteredFormat: { backgroundColor: COULEUR_A_VALIDER } },
+        fields: "userEnteredFormat.backgroundColor",
+      },
+    });
+  }
+  if (colorations.length) {
+    await client.request({
+      url: `${urlClasseur(spreadsheetId)}:batchUpdate`,
+      method: "POST",
+      data: { requests: colorations },
+    });
+  }
+
+  /* Les pointages « à valider » ne doivent pas alimenter la Synthèse avant
+     la décision de l'Administrateur. */
+  const pointagesSynthese = pointages.filter(pointage => !aValider.has(pointage.id));
+
+  let synthese;
+  try {
+    synthese = await ecrireSynthese(client, spreadsheetId, pointagesSynthese);
+  } catch (erreur) {
+    synthese = { ok: false, message: String(erreur.message || erreur) };
+    journaliser("synthese_echec", spreadsheetId, `${NOM_SYNTHESE} · ${synthese.message}`);
+  }
+
+  return {
+    ecrit: valeurs.length,
+    mode: "google",
+    range,
+    lignes: ids.map((id, index) => ({ id, ligne: premiere + index })),
+    synthese,
+  };
+}

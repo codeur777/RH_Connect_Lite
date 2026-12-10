@@ -1,0 +1,146 @@
+/** Configuration initiale du poste et test d'accès au Google Sheet. */
+
+import { genererMatricule } from "./crypto";
+import { lireMeta, query, type EtapeTransaction } from "./db";
+import { etapeMeta, etapesEtatInitial } from "./etatPoste";
+import { enTetesInstallation } from "./installation";
+
+export type TypeAppareil = "mobile" | "pc" | "pc-empreinte";
+
+export interface InformationsClasseur {
+  spreadsheetId: string;
+  sheetName: string;
+  typeAppareil: TypeAppareil;
+  sheetUrl: string;
+  compteService: string;
+}
+
+export interface CompteServicePublic {
+  compte_service: string;
+  colonnes: string[];
+  colonnes_synthese?: string[];
+  mode_test: boolean;
+}
+
+/** Accepte une URL Google Sheets ou un identifiant brut. */
+export function extraireSpreadsheetId(valeur: string): string {
+  const texte = valeur.trim();
+  const depuisUrl = texte.match(/\/spreadsheets\/d\/([A-Za-z0-9_-]+)/);
+  if (depuisUrl) return depuisUrl[1];
+  if (/^[A-Za-z0-9_-]{10,150}$/.test(texte)) return texte;
+  return "";
+}
+
+/** Informations non secrètes destinées à l'assistant de configuration. */
+export async function lireConfigPublique(spreadsheetId = ""): Promise<CompteServicePublic> {
+  const url = spreadsheetId
+    ? `/api/config/public?spreadsheet_id=${encodeURIComponent(spreadsheetId)}`
+    : "/api/config/public";
+  const reponse = await fetch(url, { cache: "no-store" });
+  if (!reponse.ok) throw new Error("Impossible de lire la configuration publique.");
+  return (await reponse.json()) as CompteServicePublic;
+}
+
+/** Vérifie réellement l'accès en écriture au classeur via le proxy serveur. */
+export async function testerClasseur(
+  classeur: InformationsClasseur,
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    const reponse = await fetch("/api/sheets/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(await enTetesInstallation()) },
+      body: JSON.stringify({
+        spreadsheet_id: classeur.spreadsheetId,
+        sheet_name: classeur.sheetName,
+        type_appareil: classeur.typeAppareil,
+      }),
+    });
+    const corps = (await reponse.json().catch(() => ({}))) as {
+      erreur?: string;
+      detail?: string;
+      mode?: string;
+    };
+
+    if (!reponse.ok) {
+      return {
+        ok: false,
+        message:
+          corps.erreur === "sheet_inaccessible"
+            ? `Classeur inaccessible : ${corps.detail || "vérifiez le partage avec le compte de service."}`
+            : "Paramètres du classeur invalides.",
+      };
+    }
+
+    return {
+      ok: true,
+      message:
+        corps.mode === "test-local"
+          ? "Classeur de test validé (mode développement)."
+          : "Écriture validée ; la ligne d'essai a été supprimée.",
+    };
+  } catch {
+    return { ok: false, message: "Serveur injoignable : impossible de tester le classeur." };
+  }
+}
+
+export async function estInstalle(): Promise<boolean> {
+  const etat = await lireMeta("etat_installation");
+  return etat === "installe";
+}
+
+export async function compteAdminExiste(): Promise<boolean> {
+  const lignes = await query<{ n: number }>("SELECT COUNT(*) AS n FROM utilisateurs WHERE role = 'admin'");
+  return Number(lignes[0]?.n) > 0;
+}
+
+/**
+ * Construit l'unique transaction qui rend l'installation définitive.
+ * Toutes les écritures (configuration, Admin, meta, journal) sont soit toutes
+ * appliquées, soit aucune. Aucun code client n'intervient.
+ */
+export function etapesInstallation(options: {
+  classeur: InformationsClasseur;
+  admin: { id: string; nom: string; prenom: string; email: string; sel: string; hash: string };
+  maintenant: string;
+}): EtapeTransaction[] {
+  const { classeur, admin, maintenant } = options;
+  const matricule = genererMatricule();
+
+  return [
+    {
+      sql: `INSERT INTO configuration
+              (id, spreadsheet_id, sheet_url, sheet_name, type_appareil, cree_le)
+            VALUES (1, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              spreadsheet_id = excluded.spreadsheet_id,
+              sheet_url = excluded.sheet_url,
+              sheet_name = excluded.sheet_name,
+              type_appareil = excluded.type_appareil`,
+      bind: [
+        classeur.spreadsheetId,
+        classeur.sheetUrl,
+        classeur.sheetName,
+        classeur.typeAppareil,
+        maintenant,
+      ],
+    },
+    {
+      sql: `INSERT INTO utilisateurs
+              (id, nom, prenom, matricule, email, pass_hash, sel, role, poste_id,
+               statut_biometrie, actif, cree_le)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'admin', NULL, 'non_enrole', 1, ?)`,
+      bind: [admin.id, admin.nom, admin.prenom, matricule, admin.email, admin.hash, admin.sel, maintenant],
+    },
+    etapeMeta("etat_installation", "installe"),
+    ...etapesEtatInitial(maintenant),
+    {
+      sql: "INSERT INTO journal (id, action, cible, detail, date) VALUES (?, 'installation_complete', ?, ?, ?)",
+      bind: [
+        `${maintenant}-${admin.id}`,
+        classeur.spreadsheetId,
+        `classeur=${classeur.spreadsheetId} · onglet=${classeur.sheetName} · appareil=${classeur.typeAppareil}`,
+        maintenant,
+      ],
+    },
+  ];
+}
