@@ -375,6 +375,33 @@ export default function Wizard() {
               )}
             </div>
             <Champ
+<<<<<<< HEAD
+=======
+              label="Nom du site"
+              value={site}
+              onChange={setSite}
+              placeholder="Ex. : Siège Lomé, Agbalépédo"
+              hint="Une entreprise peut avoir plusieurs sites : indiquez le site de ce poste."
+            />
+            <label className="block">
+              <span className="text-sm font-medium text-gray-700 dark:text-gray-200">Type de société</span>
+              <select
+                value={typeSociete}
+                onChange={evenement => setTypeSociete(evenement.target.value as TypeSociete)}
+                className="mt-2 w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-sm dark:border-gray-700 dark:bg-gray-800"
+              >
+                {TYPES_SOCIETE.map(type => (
+                  <option key={type.valeur} value={type.valeur}>
+                    {type.libelle}
+                  </option>
+                ))}
+              </select>
+              <span className="mt-1 block text-xs text-gray-500 dark:text-gray-400">
+                {TYPES_SOCIETE.find(type => type.valeur === typeSociete)?.aide}
+              </span>
+            </label>
+            <Champ
+>>>>>>> 16b4aa3 (fix: placeholder du nom de site adapte au Togo)
               label="Lien ou identifiant du Google Sheet"
               value={lienSheet}
               onChange={setLienSheet}
